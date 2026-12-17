@@ -153,6 +153,144 @@ def floor_svg(factory: VirtualFactory, now: float):
     '''
 
 
+
+
+def top_view_svg(factory: VirtualFactory, now: float):
+    def machine_state(machine: str):
+        if machine == "Q1":
+            r = factory.inspector
+        else:
+            r = factory.robots[machine]
+        failing = r.physically_down(factory.minute)
+        warning = failing and r.reported_available
+        working = r.current is not None
+        if warning:
+            status = "SENSOR FAULT"
+            accent = "#fbbf24"
+        elif failing:
+            status = "DOWN"
+            accent = "#fb7185"
+        elif working:
+            status = "BUSY"
+            accent = "#48d5b5"
+        else:
+            status = "AVAILABLE"
+            accent = "#7b91b6"
+        job = factory.orders.get(r.current) if working else None
+        return r, status, accent, job, working
+
+    def robot_cell(x, y, machine: str, title: str):
+        r, status, accent, job, working = machine_state(machine)
+        order_name = job.name if job else "–"
+        part_fill = order_color(order_name) if job else "#23334d"
+        pulse_class = "robot-spin" if working else ""
+        spark_class = "arc-pulse" if working else "hidden"
+        sensor_note = "Telemetry says AVAILABLE" if status == "SENSOR FAULT" else (
+            f"Recovery at t={r.down_until}" if status == "DOWN" else "Ready"
+        )
+        return f"""
+        <g>
+          <rect x="{x}" y="{y}" width="260" height="165" rx="18" fill="#13243b" stroke="{accent}" stroke-width="2"/>
+          <text x="{x+18}" y="{y+28}" class="station-title">{html_text(title)}</text>
+          <text x="{x+242}" y="{y+28}" text-anchor="end" class="station-status" fill="{accent}">{status}</text>
+          <rect x="{x+20}" y="{y+46}" width="220" height="96" rx="12" fill="#0f1a2b" stroke="#4b648a" stroke-dasharray="7 6"/>
+          <rect x="{x+92}" y="{y+73}" width="76" height="42" rx="10" fill="{part_fill}" fill-opacity="0.18" stroke="{part_fill}" stroke-width="2"/>
+          <text x="{x+130}" y="{y+100}" text-anchor="middle" class="part-text-small">{html_text(order_name)}</text>
+          <circle cx="{x+57}" cy="{y+92}" r="17" fill="#58769d"/>
+          <g transform="translate({x+57} {y+92})" class="{pulse_class}">
+            <line x1="0" y1="0" x2="32" y2="-18" stroke="#9ac8fc" stroke-width="11" stroke-linecap="round"/>
+            <circle cx="32" cy="-18" r="8" fill="#6c9bc8"/>
+            <line x1="32" y1="-18" x2="58" y2="-4" stroke="#d8ebff" stroke-width="8" stroke-linecap="round"/>
+            <circle cx="58" cy="-4" r="6" fill="#eef7ff"/>
+            <circle cx="66" cy="-4" r="6" class="{spark_class}" fill="#ffd56e"/>
+          </g>
+          <text x="{x+20}" y="{y+156}" class="small-text">{html_text(sensor_note)}</text>
+        </g>
+        """
+
+    def inspection_cell(x, y):
+        r, status, accent, job, working = machine_state("Q1")
+        order_name = job.name if job else "–"
+        part_fill = order_color(order_name) if job else "#23334d"
+        scanner_class = "scanner" if working else ""
+        return f"""
+        <g>
+          <rect x="{x}" y="{y}" width="240" height="165" rx="18" fill="#13243b" stroke="{accent}" stroke-width="2"/>
+          <text x="{x+18}" y="{y+28}" class="station-title">Q1 · Inspection station</text>
+          <text x="{x+220}" y="{y+28}" text-anchor="end" class="station-status" fill="{accent}">{status}</text>
+          <rect x="{x+25}" y="{y+55}" width="190" height="78" rx="12" fill="#23354f" stroke="#718aaf"/>
+          <rect x="{x+82}" y="{y+78}" width="76" height="34" rx="8" fill="{part_fill}" fill-opacity="0.18" stroke="{part_fill}" stroke-width="2"/>
+          <text x="{x+120}" y="{y+100}" text-anchor="middle" class="part-text-small">{html_text(order_name)}</text>
+          <g class="{scanner_class}">
+             <line x1="{x+50}" y1="{y+65}" x2="{x+50}" y2="{y+125}" stroke="#50ead4" stroke-width="5" stroke-linecap="round"/>
+          </g>
+          <text x="{x+20}" y="{y+156}" class="small-text">Optical quality inspection and release</text>
+        </g>
+        """
+
+    waiting = [o.name for o in factory.orders.values() if o.status == "WAITING_WELD"]
+    completed = [o.name for o in factory.orders.values() if o.status == "COMPLETED"]
+    w1_block = robot_cell(190, 66, "W1", "W1 · 6-axis welding robot")
+    w2_block = robot_cell(190, 265, "W2", "W2 · 6-axis welding robot")
+    q1_block = inspection_cell(560, 164)
+    waiting_preview = " · ".join(waiting[:6]) if waiting else "(empty)"
+    completed_preview = " · ".join(completed[-6:]) if completed else "(none yet)"
+    return f"""
+    <div class="factory-wrapper">
+    <style>
+      .factory-wrapper {{ background:#0b172a;border-radius:18px;padding:8px;overflow:hidden; }}
+      .factory-wrapper svg {{width:100%;height:auto;display:block;min-width:540px;}}
+      .factory-wrapper .heading {{font:bold 20px system-ui;fill:#edf5ff}}
+      .factory-wrapper .station-title {{font:bold 17px system-ui;fill:#f1f7ff}}
+      .factory-wrapper .station-status {{font:bold 11px system-ui}}
+      .factory-wrapper .small-text {{font:12px system-ui;fill:#adc3e3}}
+      .factory-wrapper .light-text {{font:14px system-ui;fill:#d7e5fa}}
+      .factory-wrapper .part-text-small {{font:bold 17px system-ui;fill:#f1f7ff}}
+      .factory-wrapper .robot-spin {{ animation: top-robot .9s ease-in-out infinite alternate; transform-origin:center; }}
+      .factory-wrapper .arc-pulse {{ animation: blink .35s ease-in-out infinite alternate; }}
+      .factory-wrapper .scanner {{ animation: scan 1.0s linear infinite alternate; }}
+      .factory-wrapper .hidden {{display:none}}
+      @keyframes top-robot {{0% {{transform:rotate(-9deg)}} 100% {{transform:rotate(12deg)}}}}
+      @keyframes blink {{from {{opacity:.18}} to {{opacity:1}}}}
+      @keyframes scan {{from {{transform:translateX(0px)}} to {{transform:translateX(106px)}}}}
+      @media (prefers-reduced-motion: reduce) {{.factory-wrapper .robot-spin,.factory-wrapper .arc-pulse,.factory-wrapper .scanner {{animation:none;}}}}
+    </style>
+    <svg viewBox="0 0 1050 500" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Top view of a production line with two 6-axis welding robots and one inspection station">
+      <rect x="10" y="10" width="1030" height="480" rx="18" fill="#0c182b" stroke="#26354d" />
+      <text x="34" y="40" class="heading">FACTORY TOP VIEW · PRODUCTION LINE</text>
+      <text x="1010" y="40" text-anchor="end" class="light-text">Simulated t = {now:.1f} min</text>
+
+      <rect x="28" y="171" width="118" height="112" rx="15" fill="#13243b" stroke="#506c92" stroke-width="2"/>
+      <text x="46" y="196" class="station-title">Infeed</text>
+      <text x="46" y="221" class="small-text">Waiting: {len(waiting)}</text>
+      <text x="46" y="244" class="small-text">{html_text(waiting_preview)}</text>
+
+      <path d="M146 227 H175 V148 H186" stroke="#6b8eb7" stroke-width="8" fill="none" stroke-linecap="round"/>
+      <path d="M146 227 H175 V347 H186" stroke="#6b8eb7" stroke-width="8" fill="none" stroke-linecap="round"/>
+      <polygon points="189,148 176,140 176,156" fill="#a3bedf"/>
+      <polygon points="189,347 176,339 176,355" fill="#a3bedf"/>
+
+      {w1_block}
+      {w2_block}
+
+      <path d="M450 148 H515 V227 H553" stroke="#6b8eb7" stroke-width="8" fill="none" stroke-linecap="round"/>
+      <path d="M450 347 H515 V227" stroke="#6b8eb7" stroke-width="8" fill="none" stroke-linecap="round"/>
+      <polygon points="556,227 543,219 543,235" fill="#a3bedf"/>
+
+      {q1_block}
+
+      <path d="M800 246 H850" stroke="#6b8eb7" stroke-width="8" fill="none" stroke-linecap="round"/>
+      <polygon points="853,246 840,238 840,254" fill="#a3bedf"/>
+      <rect x="860" y="190" width="158" height="112" rx="15" fill="#132c34" stroke="#48d5b5" stroke-width="2"/>
+      <text x="880" y="214" class="station-title">Outfeed</text>
+      <text x="880" y="239" class="small-text">Completed: {len(completed)} / {len(factory.orders)}</text>
+      <text x="880" y="262" class="small-text">{html_text(completed_preview)}</text>
+
+      <text x="34" y="470" class="small-text">Top view only: synthetic factory layout with two robotic welding cells feeding a single inspection station.</text>
+    </svg>
+    </div>
+    """
+
 def gantt_chart(factory: VirtualFactory, now: float):
     fig = go.Figure()
     shown = set()
@@ -258,9 +396,12 @@ def live_view():
     elif not st.session_state.factory_running:
         st.caption("Simulation paused. Select Start / Resume, Step +1 min, or inject an urgent order.")
 
-    gantt_tab, orders_tab, logs_tab, comparison_tab = st.tabs([
-        "Production Gantt", "Orders & machine KPIs", "Agent messages & faults", "Scenario comparison"
+    topview_tab, gantt_tab, orders_tab, logs_tab, comparison_tab = st.tabs([
+        "Factory top view", "Production Gantt", "Orders & machine KPIs", "Agent messages & faults", "Scenario comparison"
     ])
+    with topview_tab:
+        st.html(top_view_svg(factory, clock))
+        st.caption("Top-down schematic of the line: two 6-axis welding robot cells feeding one inspection station. Colors reflect live machine state.")
     with gantt_tab:
         st.plotly_chart(gantt_chart(factory, clock), width="stretch")
         st.caption("Bars show operations that have started; the dashed line is the current simulation time. Hatched bars mark actual downtime.")

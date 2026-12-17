@@ -26,6 +26,17 @@ def html_text(x):
     return html.escape(str(x), quote=True)
 
 
+def render_factory_svg(markup: str):
+    """Render SVG inside an iframe: st.html sanitization can remove SVG elements."""
+    if hasattr(st, "iframe"):
+        # Streamlit 1.56+; automatically sizes the iframe to SVG content.
+        st.iframe(markup, width="stretch", height="content", alt="Animated virtual factory floor")
+    else:
+        # Compatibility with Streamlit 1.49–1.55.
+        import streamlit.components.v1 as components
+        components.html(markup, height=630, scrolling=True)
+
+
 def station_svg(x, y, w, h, machine, title, factory: VirtualFactory, now: float):
     if machine == "Q1":
         r = factory.inspector
@@ -197,12 +208,14 @@ def top_view_svg(factory: VirtualFactory, now: float):
           <rect x="{x+92}" y="{y+73}" width="76" height="42" rx="10" fill="{part_fill}" fill-opacity="0.18" stroke="{part_fill}" stroke-width="2"/>
           <text x="{x+130}" y="{y+100}" text-anchor="middle" class="part-text-small">{html_text(order_name)}</text>
           <circle cx="{x+57}" cy="{y+92}" r="17" fill="#58769d"/>
-          <g transform="translate({x+57} {y+92})" class="{pulse_class}">
+          <g transform="translate({x+57} {y+92})">
+            <g class="{pulse_class}">
             <line x1="0" y1="0" x2="32" y2="-18" stroke="#9ac8fc" stroke-width="11" stroke-linecap="round"/>
             <circle cx="32" cy="-18" r="8" fill="#6c9bc8"/>
             <line x1="32" y1="-18" x2="58" y2="-4" stroke="#d8ebff" stroke-width="8" stroke-linecap="round"/>
             <circle cx="58" cy="-4" r="6" fill="#eef7ff"/>
             <circle cx="66" cy="-4" r="6" class="{spark_class}" fill="#ffd56e"/>
+            </g>
           </g>
           <text x="{x+20}" y="{y+156}" class="small-text">{html_text(sensor_note)}</text>
         </g>
@@ -246,7 +259,7 @@ def top_view_svg(factory: VirtualFactory, now: float):
       .factory-wrapper .small-text {{font:12px system-ui;fill:#adc3e3}}
       .factory-wrapper .light-text {{font:14px system-ui;fill:#d7e5fa}}
       .factory-wrapper .part-text-small {{font:bold 17px system-ui;fill:#f1f7ff}}
-      .factory-wrapper .robot-spin {{ animation: top-robot .9s ease-in-out infinite alternate; transform-origin:center; }}
+      .factory-wrapper .robot-spin {{ animation: top-robot .9s ease-in-out infinite alternate; transform-box:fill-box; transform-origin:10% 50%; }}
       .factory-wrapper .arc-pulse {{ animation: blink .35s ease-in-out infinite alternate; }}
       .factory-wrapper .scanner {{ animation: scan 1.0s linear infinite alternate; }}
       .factory-wrapper .hidden {{display:none}}
@@ -383,7 +396,7 @@ def live_view():
             st.rerun(scope="fragment")
 
     clock = st.session_state.factory_clock
-    st.html(floor_svg(factory, clock))
+    render_factory_svg(floor_svg(factory, clock))
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Simulated time", f"{clock:.1f} min")
@@ -400,7 +413,7 @@ def live_view():
         "Factory top view", "Production Gantt", "Orders & machine KPIs", "Agent messages & faults", "Scenario comparison"
     ])
     with topview_tab:
-        st.html(top_view_svg(factory, clock))
+        render_factory_svg(top_view_svg(factory, clock))
         st.caption("Top-down schematic of the line: two 6-axis welding robot cells feeding one inspection station. Colors reflect live machine state.")
     with gantt_tab:
         st.plotly_chart(gantt_chart(factory, clock), width="stretch")

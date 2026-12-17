@@ -1,163 +1,313 @@
-"""Streamlit dashboard for the virtual multi-agent welding factory."""
+"""Virtual Smart Factory V2: 2D live simulation, order injection, sensor faults.
+
+Run: streamlit run app.py
+"""
+
+import html
+import time
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from simulator import SCENARIOS, STRATEGIES, simulate
+from simulator import SCENARIOS, STRATEGIES, VirtualFactory, run_complete
 
-st.set_page_config(
-    page_title="Virtual Smart Factory | Multi-Agent Scheduling",
-    page_icon="🏭",
-    layout="wide",
-)
+st.set_page_config(page_title="Virtual Smart Factory | Live Floor", page_icon="🏭", layout="wide")
 
-st.title("Virtual Smart Factory")
-st.caption("Production scheduling and machine-breakdown recovery | Educational discrete-event simulation")
+PALETTE = ["#67a6ff", "#f6a858", "#39c9b0", "#c2a2ff", "#fd7d95", "#edce72", "#68d1f6"]
+
+
+def order_color(name: str) -> str:
+    index = (ord(name[0]) - ord("A")) if len(name) == 1 else 4
+    return PALETTE[index % len(PALETTE)]
+
+
+def html_text(x):
+    return html.escape(str(x), quote=True)
+
+
+def station_svg(x, y, w, h, machine, title, factory: VirtualFactory, now: float):
+    if machine == "Q1":
+        r = factory.inspector
+    else:
+        r = factory.robots[machine]
+    failing = r.physically_down(factory.minute)
+    warning = failing and r.reported_available
+    working = r.current is not None
+    if warning:
+        status = "SENSOR CONFLICT"
+        accent = "#fbbf24"
+    elif failing:
+        status = "DOWN / REPAIR"
+        accent = "#fb7185"
+    elif working:
+        status = "INSPECTING" if machine == "Q1" else "WELDING"
+        accent = "#48d5b5"
+    else:
+        status = "IDLE"
+        accent = "#7b91b6"
+
+    job = factory.orders.get(r.current) if working else None
+    progress = max(0.0, min(1.0, (now - (job.inspection_start if machine == "Q1" else job.weld_start)) /
+                            max(1, (r.busy_until - (job.inspection_start if machine == "Q1" else job.weld_start))))) if job else 0.0
+    bar_x, bar_y, bar_w = x + 17, y + h - 17, w - 34
+    body = f'''
+    <rect x="{x}" y="{y}" width="{w}" height="{h}" rx="17" fill="#13243b" stroke="{accent}" stroke-width="2"/>
+    <text x="{x+18}" y="{y+27}" class="station-title">{html_text(title)}</text>
+    <text x="{x+w-15}" y="{y+27}" text-anchor="end" class="station-status" fill="{accent}">{status}</text>
+    <rect x="{bar_x}" y="{bar_y}" width="{bar_w}" height="7" rx="4" fill="#293b54"/>
+    <rect x="{bar_x}" y="{bar_y}" width="{max(0,bar_w * progress):.1f}" height="7" rx="4" fill="{accent}"/>
+    '''
+    if machine == "Q1":
+        body += f'''
+        <rect x="{x+30}" y="{y+63}" width="83" height="50" rx="8" fill="#263a57" stroke="#718aaf"/>
+        <rect x="{x+40}" y="{y+76}" width="62" height="20" rx="5" fill="#32536a"/>
+        <g class="{'scanner' if working else ''}">
+        <line x1="{x+46}" y1="{y+72}" x2="{x+46}" y2="{y+101}" stroke="#50ead4" stroke-width="4" stroke-linecap="round"/>
+        </g>
+        '''
+    else:
+        base_x, base_y = x + 62, y + 112
+        body += f'''
+        <g transform="translate({base_x} {base_y})">
+            <rect x="-28" y="-5" width="56" height="13" rx="4" fill="#506c92"/>
+            <circle cx="0" cy="-4" r="13" fill="#7a9ac5"/>
+            <g class="{'welding-arm' if working else ''}">
+                <line x1="0" y1="-4" x2="32" y2="-35" stroke="#9ac8fc" stroke-width="12" stroke-linecap="round"/>
+                <circle cx="32" cy="-35" r="10" fill="#6c9bc8"/>
+                <line x1="32" y1="-35" x2="58" y2="-17" stroke="#c6defc" stroke-width="9" stroke-linecap="round"/>
+                <circle cx="58" cy="-17" r="7" fill="#e4f1ff"/>
+                <circle cx="61" cy="-9" r="6" class="{'sparks' if working else 'hidden'}" fill="#ffd56e"/>
+            </g>
+        </g>
+        '''
+    if job:
+        body += f'''
+        <rect x="{x+125}" y="{y+66}" width="83" height="48" rx="9" fill="{order_color(job.name)}" fill-opacity="0.17" stroke="{order_color(job.name)}" stroke-width="2"/>
+        <text x="{x+166}" y="{y+96}" class="part-text" text-anchor="middle">{html_text(job.name)}</text>
+        <text x="{x+w-20}" y="{y+h-26}" class="small-text" text-anchor="end">{round(progress*100):d}%</text>
+        '''
+    else:
+        extra = (f"Actual: DOWN / Sensor: AVAILABLE" if warning else
+                 f"Back online at t={r.down_until}" if failing else "Ready for next order")
+        body += f'<text x="{x+123}" y="{y+94}" class="small-text">{html_text(extra)}</text>'
+    return body
+
+
+def floor_svg(factory: VirtualFactory, now: float):
+    waiting = [o.name for o in factory.orders.values() if o.status == "WAITING_WELD"]
+    future = [o.name for o in factory.orders.values() if o.status == "PLANNED"]
+    completed = [o.name for o in factory.orders.values() if o.status == "COMPLETED"]
+    queue_lines = [" · ".join(waiting[i:i+4]) for i in range(0, min(len(waiting), 8), 4)] or ["(empty)"]
+    done_lines = [" · ".join(completed[-8:][i:i+4]) for i in range(0, min(len(completed), 8), 4)] or ["(none yet)"]
+    queue_svg = "".join(f'<text x="46" y="{250+i*21}" class="light-text">{html_text(line)}</text>' for i, line in enumerate(queue_lines))
+    done_svg = "".join(f'<text x="996" y="{240+i*21}" class="light-text">{html_text(line)}</text>' for i, line in enumerate(done_lines))
+    return f'''
+    <div class="factory-wrapper">
+    <style>
+      .factory-wrapper {{ background:#0b172a;border-radius:18px;padding:8px;overflow:hidden; }}
+      .factory-wrapper svg {{width:100%;height:auto;display:block;min-width:540px;}}
+      .factory-wrapper .heading {{font:bold 20px system-ui;fill:#edf5ff}}
+      .factory-wrapper .station-title {{font:bold 17px system-ui;fill:#f1f7ff}}
+      .factory-wrapper .station-status {{font:bold 11px system-ui}}
+      .factory-wrapper .small-text {{font:12px system-ui;fill:#adc3e3}}
+      .factory-wrapper .part-text {{font:bold 27px system-ui;fill:#f1f7ff}}
+      .factory-wrapper .light-text {{font:14px system-ui;fill:#d7e5fa}}
+      .factory-wrapper .welding-arm {{ animation: arm-weld .62s ease-in-out infinite alternate;transform-origin:0px -4px;}}
+      .factory-wrapper .sparks {{ animation: blink .4s ease-in-out infinite alternate; }}
+      .factory-wrapper .scanner {{animation: scan 1s linear infinite alternate;}}
+      .factory-wrapper .hidden {{display:none}}
+      @keyframes arm-weld {{0% {{transform:rotate(-8deg)}} 100% {{transform:rotate(12deg)}}}}
+      @keyframes blink {{from {{opacity:.15}} to {{opacity:1}}}}
+      @keyframes scan {{from {{transform:translateX(0px)}} to {{transform:translateX(48px)}}}}
+      @media (prefers-reduced-motion: reduce) {{.factory-wrapper .welding-arm,.factory-wrapper .sparks,.factory-wrapper .scanner {{animation:none;}}}}
+    </style>
+    <svg viewBox="0 0 1150 447" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Animated 2D robotic welding factory with queue, welding robots, inspection and finished products">
+      <rect x="9" y="9" width="1132" height="429" rx="18" fill="#0c182b" stroke="#26354d" />
+      <text x="34" y="39" class="heading">LIVE FACTORY FLOOR</text>
+      <text x="1110" y="39" class="light-text" text-anchor="end">Simulated t = {now:.1f} min</text>
+      <rect x="28" y="142" width="216" height="160" rx="17" fill="#13243b" stroke="#506c92" stroke-width="2"/>
+      <text x="46" y="168" class="station-title">Order queue</text>
+      <text x="46" y="195" class="light-text">Waiting: {len(waiting)}</text>
+      <text x="46" y="215" class="small-text">Planned arrivals: {len(future)}</text>
+      {queue_svg}
+      <path d="M245 222 H280 V119 H302" stroke="#6b8eb7" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <path d="M280 222 V328 H302" stroke="#6b8eb7" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <polygon points="305,119 293,111 293,127" fill="#a3bedf"/>
+      <polygon points="305,328 293,320 293,336" fill="#a3bedf"/>
+      {station_svg(310, 54, 280, 150, 'W1', 'W1 · Welding robot', factory, now)}
+      {station_svg(310, 250, 280, 150, 'W2', 'W2 · Welding robot', factory, now)}
+      <path d="M593 130 H631 V225 H653" stroke="#6b8eb7" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <path d="M593 325 H631 V225" stroke="#6b8eb7" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <polygon points="656,225 644,217 644,233" fill="#a3bedf"/>
+      {station_svg(665, 153, 270, 150, 'Q1', 'Q1 · Inspection', factory, now)}
+      <path d="M940 225 H967" stroke="#6b8eb7" stroke-width="7" fill="none" stroke-linecap="round"/>
+      <polygon points="970,225 958,217 958,233" fill="#a3bedf"/>
+      <rect x="978" y="142" width="148" height="160" rx="17" fill="#132c34" stroke="#48d5b5" stroke-width="2"/>
+      <text x="997" y="170" class="station-title">Finished</text>
+      <text x="997" y="201" class="light-text">{len(completed)} / {len(factory.orders)} orders</text>
+      {done_svg}
+      <text x="38" y="418" class="small-text">Animated robot arms and scanner are simulated; no physical machines are connected.</text>
+    </svg>
+    </div>
+    '''
+
+
+def gantt_chart(factory: VirtualFactory, now: float):
+    fig = go.Figure()
+    shown = set()
+    for op in factory.operations:
+        name = op["order"]
+        fig.add_trace(go.Bar(
+            y=[op["machine"]], x=[op["end"] - op["start"]], base=[op["start"]],
+            orientation="h", name=f"Order {name}", legendgroup=name,
+            showlegend=(name not in shown and len(shown) < 9),
+            marker_color=order_color(name),
+            hovertemplate=(f"Order {name}: {op['operation']}<br>"
+                           f"{op['machine']} · {op['start']}–{op['end']} min<extra></extra>"),
+        ))
+        shown.add(name)
+    for idx, outage in enumerate(factory.repairs):
+        fig.add_trace(go.Bar(
+            y=[outage["machine"]], x=[outage["end"]-outage["start"]],
+            base=[outage["start"]], orientation="h",
+            marker_color="rgba(237,85,110,.37)", marker_pattern_shape="/",
+            name="Actual downtime", showlegend=(idx==0),
+        ))
+    fig.add_vline(x=now, line_color="#d54c55", line_dash="dash",
+                  annotation_text=f"Now {now:.1f}", annotation_position="top")
+    fig.update_layout(
+        barmode="overlay", height=330, xaxis_title="Simulated minutes",
+        yaxis=dict(categoryorder="array", categoryarray=["Q1", "W2", "W1"]),
+        xaxis=dict(range=[0, max(17, now + 5, max((t['end'] for t in factory.operations), default=0)+1)]),
+        legend=dict(orientation="h", yanchor="bottom", y=1.08, x=0),
+        margin=dict(l=12, r=12, t=55, b=35),
+    )
+    return fig
+
+
+st.title("Virtual Smart Factory · Live 2D")
+st.caption("Multi-agent production control · Synthetic orders · Faulty sensor detection · Simulated factory-floor animation")
 
 with st.sidebar:
-    st.header("Factory controls")
-    strategy = st.selectbox("Scheduling architecture", STRATEGIES, index=0)
-    scenario = st.selectbox("Production scenario", SCENARIOS, index=2)
-    repair_minutes = st.slider("W1 repair duration (minutes)", min_value=1, max_value=12, value=5,
-                               disabled=scenario == "Normal production")
+    st.header("Factory settings")
+    chosen_strategy = st.selectbox("Architecture", STRATEGIES)
+    chosen_scenario = st.selectbox("Scenario", SCENARIOS)
+    chosen_orders = st.slider("Initial orders", 3, 20, 10)
+    speed = st.slider("Seconds per simulated minute", 0.4, 2.0, 0.8, 0.2)
+    st.caption("Lower = faster. Each machine processes one order at a time.")
     st.divider()
-    st.markdown("**Factory configuration**")
-    st.write("Welding robots: W1 and W2")
-    st.write("Inspection station: Q1")
-    st.write("Orders: A, B and C (released at minute 0)")
-    st.caption("W1 failure occurs at minute 6, just before Order C would start. Processing times are hypothetical.")
+    st.write("**Stations:** W1, W2 welding; Q1 inspection")
+    st.write("**Scenario:** At minute 6, W1 may fail for five minutes. In the faulty-sensor case, its telemetry falsely continues to report AVAILABLE.")
+    st.caption("First orders arrive at t=0 (A, B), t=6 (C). Later orders enter every two minutes. These arrivals are identical across scenarios.")
 
-result = simulate(strategy, scenario, repair_minutes)
+config_key = (chosen_orders, chosen_strategy, chosen_scenario)
+if st.session_state.get("factory_config_key") != config_key:
+    st.session_state.factory_config_key = config_key
+    st.session_state.factory_sim = VirtualFactory(chosen_orders, chosen_strategy, chosen_scenario)
+    st.session_state.factory_clock = 0.0
+    st.session_state.factory_running = False
+    st.session_state.factory_last_wall = time.monotonic()
 
-k1, k2, k3, k4 = st.columns(4)
-k1.metric("Makespan", f"{result['makespan']} min")
-k2.metric("Completed orders", f"{result['completed_orders']} / 3")
-k3.metric("Mean flow time", f"{result['mean_flow_time']:.1f} min")
-k4.metric("Reassignments", result["reassignments"])
 
-st.subheader("Production Gantt chart")
-colors = {"A": "#3779c8", "B": "#df8b38", "C": "#24977d"}
-fig = go.Figure()
+@st.fragment(run_every="0.5s")
+def live_view():
+    factory: VirtualFactory = st.session_state.factory_sim
+    wall = time.monotonic()
+    if st.session_state.factory_running:
+        delta = max(0.0, min(wall - st.session_state.factory_last_wall, 3.0))
+        st.session_state.factory_clock += delta / speed
+        factory.advance_to(st.session_state.factory_clock)
+        if factory.done:
+            st.session_state.factory_running = False
+            st.session_state.factory_clock = float(factory.makespan)
+    st.session_state.factory_last_wall = wall
 
-for name in ("A", "B", "C"):
-    tasks = [t for t in result["schedule"] if t["order"] == name]
-    for idx, task in enumerate(tasks):
-        fig.add_trace(go.Bar(
-            y=[task["machine"]],
-            x=[task["end"] - task["start"]],
-            base=[task["start"]],
-            orientation="h",
-            name=f"Order {name}",
-            legendgroup=name,
-            showlegend=idx == 0,
-            marker_color=colors[name],
-            text=[f"{name} | {task['operation'].title()}"],
-            textposition="inside",
-            hovertemplate=(
-                f"Order {name} | {task['operation']}<br>"
-                f"Machine: {task['machine']}<br>"
-                f"Start: {task['start']} min<br>"
-                f"Finish: {task['end']} min<extra></extra>"
-            ),
-        ))
+    action1, action2, action3, action4 = st.columns([1.2, 1, 1.6, 2])
+    with action1:
+        if st.button("Pause" if st.session_state.factory_running else "Start / Resume", use_container_width=True):
+            st.session_state.factory_running = not st.session_state.factory_running
+            st.session_state.factory_last_wall = time.monotonic()
+    with action2:
+        if st.button("Step +1 min", use_container_width=True):
+            st.session_state.factory_running = False
+            st.session_state.factory_clock = float(factory.minute + 1)
+            factory.advance_to(st.session_state.factory_clock)
+    with action3:
+        if st.button("+ Inject urgent order", use_container_width=True):
+            factory.inject_urgent_order()
+    with action4:
+        if st.button("Reset simulation", use_container_width=True):
+            st.session_state.factory_sim = VirtualFactory(*config_key)
+            st.session_state.factory_clock = 0.0
+            st.session_state.factory_running = False
+            st.session_state.factory_last_wall = time.monotonic()
+            st.rerun(scope="fragment")
 
-for idx, outage in enumerate(result["repairs"]):
-    fig.add_trace(go.Bar(
-        y=[outage["machine"]],
-        x=[outage["end"] - outage["start"]],
-        base=[outage["start"]],
-        orientation="h",
-        name="Robot repair",
-        showlegend=idx == 0,
-        marker_color="rgba(180, 35, 40, 0.4)",
-        marker_pattern_shape="/",
-        hovertemplate=f"W1 down: {outage['start']}–{outage['end']} min<extra></extra>",
-    ))
+    clock = st.session_state.factory_clock
+    st.html(floor_svg(factory, clock))
 
-if result["repairs"]:
-    fig.add_vline(x=6, line_color="#ad3030", line_dash="dash")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Simulated time", f"{clock:.1f} min")
+    k2.metric("Completed", f"{factory.completed_count} / {len(factory.orders)}")
+    k3.metric("Sensor mismatches", factory.sensor_conflicts)
+    k4.metric("Makespan", f"{factory.makespan} min" if factory.done else "In progress")
 
-fig.update_layout(
-    barmode="overlay",
-    height=350,
-    xaxis_title="Simulated time (minutes)",
-    yaxis_title="Machine",
-    yaxis=dict(categoryorder="array", categoryarray=["Q1", "W2", "W1"]),
-    xaxis=dict(range=[0, result["makespan"] + 1], dtick=1),
-    legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
-    margin=dict(l=20, r=20, t=55, b=35),
-)
-st.plotly_chart(fig, width="stretch")
+    if factory.done:
+        st.success(f"All {len(factory.orders)} orders completed. Makespan: {factory.makespan} simulated minutes.")
+    elif not st.session_state.factory_running:
+        st.caption("Simulation paused. Select Start / Resume, Step +1 min, or inject an urgent order.")
 
-left, right = st.columns([1, 1])
-with left:
-    st.subheader("Machine utilization")
-    utilization = pd.DataFrame([
-        {"Machine": name, "Utilization (%)": round(result["utilization"][name], 1)}
-        for name in ("W1", "W2", "Q1")
+    gantt_tab, orders_tab, logs_tab, comparison_tab = st.tabs([
+        "Production Gantt", "Orders & machine KPIs", "Agent messages & faults", "Scenario comparison"
     ])
-    st.bar_chart(utilization.set_index("Machine"), y="Utilization (%)")
-    st.caption("Busy time divided by total makespan. Includes zero-productivity repair periods in the denominator.")
-with right:
-    st.subheader("Order completion times")
-    finished = pd.DataFrame([
-        {"Order": name, "Completed at (min)": result["completion_times"][name]}
-        for name in ("A", "B", "C")
-    ])
-    st.dataframe(finished, hide_index=True, width="stretch")
-    st.metric("Throughput", f"{result['throughput_per_hour']:.2f} orders/hour")
+    with gantt_tab:
+        st.plotly_chart(gantt_chart(factory, clock), width="stretch")
+        st.caption("Bars show operations that have started; the dashed line is the current simulation time. Hatched bars mark actual downtime.")
+    with orders_tab:
+        df_orders = pd.DataFrame([{
+            "Order": o.name, "Priority": "URGENT" if o.priority else "Normal",
+            "Released at": o.release_at, "Due": o.due_at,
+            "Status": o.status.replace("_", " "), "Robot": o.assigned_robot or "–",
+            "Weld done": o.weld_end, "Inspection done": o.inspection_end,
+        } for o in factory.orders.values()])
+        st.dataframe(df_orders, hide_index=True, width="stretch", height=280)
+        util = factory.utilization(clock)
+        st.write("**Utilization of elapsed simulated time**")
+        st.dataframe(pd.DataFrame([{"Machine": m, "Utilization (%)": round(v,1)} for m,v in util.items()]),
+                     hide_index=True, width="stretch")
+        st.download_button("Download order report", df_orders.to_csv(index=False).encode(),
+                           file_name="factory_orders_v2.csv", mime="text/csv", key="dl_orders")
+    with logs_tab:
+        a, b = st.columns(2)
+        with a:
+            st.write("**Event log**")
+            st.dataframe(pd.DataFrame(factory.events), hide_index=True, width="stretch", height=280)
+        with b:
+            st.write("**Agent communication**")
+            if factory.messages:
+                st.dataframe(pd.DataFrame(factory.messages), hide_index=True, width="stretch", height=280)
+            else:
+                st.info("Select Multi-agent bidding to see CFP, PROPOSE, AWARD, CONFIRM and REJECT.")
+        if factory.sensor_conflicts:
+            st.warning("A false availability report was detected. The physical machine interlock rejected the start and the robot was quarantined until recovery.")
+        event_df = pd.DataFrame(factory.events)
+        st.download_button("Download event log", event_df.to_csv(index=False).encode(),
+                           file_name="factory_events_v2.csv", mime="text/csv", key="dl_events")
+    with comparison_tab:
+        trials = []
+        for architecture in STRATEGIES:
+            for scen in SCENARIOS:
+                result = run_complete(chosen_orders, architecture, scen)
+                trials.append({
+                    "Architecture": architecture, "Scenario": scen,
+                    "Makespan (min)": result.makespan,
+                    "Sensor mismatches": result.sensor_conflicts,
+                    "Orders": chosen_orders,
+                })
+        st.dataframe(pd.DataFrame(trials), hide_index=True, width="stretch")
+        st.caption("Offline comparisons use identical initial orders and release times, with the same earliest-finish heuristic. The table excludes live urgent orders. Fault handling is simplified and no physical PLC is connected.")
 
-schedule_tab, agents_tab, events_tab, comparison_tab = st.tabs([
-    "Scheduled operations", "Agent messages", "Event log", "Scenario comparison"
-])
 
-with schedule_tab:
-    operations_df = pd.DataFrame(result["schedule"])[
-        ["order", "machine", "operation", "start", "end"]
-    ].rename(columns={"order": "Order", "machine": "Machine", "operation": "Operation",
-                      "start": "Start (min)", "end": "Finish (min)"})
-    st.dataframe(operations_df.sort_values(["Start (min)", "Machine"]), hide_index=True, width="stretch")
-    st.download_button("Download operation schedule (CSV)", operations_df.to_csv(index=False).encode("utf-8"),
-                       file_name="factory_schedule.csv", mime="text/csv")
-
-with agents_tab:
-    if result["messages"]:
-        messages_df = pd.DataFrame(result["messages"])
-        st.dataframe(messages_df, hide_index=True, width="stretch")
-        st.download_button("Download agent messages (CSV)", messages_df.to_csv(index=False).encode("utf-8"),
-                           file_name="agent_messages.csv", mime="text/csv")
-    else:
-        st.info("Centralized scheduling reads machine availability directly. Choose 'Multi-agent bidding' to view the CFP, PROPOSE, AWARD and CONFIRM messages.")
-
-with events_tab:
-    events_df = pd.DataFrame(result["events"])
-    st.dataframe(events_df, hide_index=True, width="stretch")
-    st.download_button("Download event log (CSV)", events_df.to_csv(index=False).encode("utf-8"),
-                       file_name="factory_events.csv", mime="text/csv")
-
-with comparison_tab:
-    comparison = []
-    for method in STRATEGIES:
-        for case in SCENARIOS:
-            trial = simulate(method, case, repair_minutes)
-            comparison.append({
-                "Architecture": method,
-                "Scenario": case,
-                "Makespan (min)": trial["makespan"],
-                "Reassignments": trial["reassignments"],
-            })
-    comparison_df = pd.DataFrame(comparison)
-    st.dataframe(comparison_df, hide_index=True, width="stretch")
-    st.bar_chart(comparison_df.pivot(index="Scenario", columns="Architecture", values="Makespan (min)"))
-    waiting = simulate(strategy, SCENARIOS[1], repair_minutes)
-    adaptive = simulate(strategy, SCENARIOS[2], repair_minutes)
-    improvement = 100 * (waiting["makespan"] - adaptive["makespan"]) / waiting["makespan"]
-    st.write(f"For this repair duration, reassignment changes makespan from **{waiting['makespan']}** "
-             f"to **{adaptive['makespan']} minutes** ({improvement:.1f}% reduction).")
-    st.caption("Both architectures intentionally use the same earliest-completion rule. They can produce identical makespans; agent communication alone does not guarantee better performance.")
-
-st.divider()
-st.caption("Assumptions: deterministic processing times, one job per machine, no transport/setup times, "
-           "no overlapping operations, instantaneous communication, and breakdown at a job boundary. "
-           "This is a proof of concept rather than a validated factory digital twin.")
+live_view()
+st.caption("Research prototype, not a PLC, ROS controller or safety-certified digital twin. Physical availability is checked independently of simulated sensor telemetry before welding starts.")
